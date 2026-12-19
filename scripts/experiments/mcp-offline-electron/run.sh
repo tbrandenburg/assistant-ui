@@ -10,7 +10,7 @@ app="$work/app"
 mkdir -p "$tools" "$app" "$artifacts" "$root/packages/react/.offline-probe"
 cd "$tools"
 npm init -y >/dev/null
-npm install --save-exact --no-audit --no-fund electron@45.7.0 electron-builder@26.18.0 playwright@1.66.0 esbuild@0.27.3
+npm install --save-exact --no-audit --no-fund electron-builder@26.18.0 playwright@1.66.0 esbuild@0.27.3
 cp package-lock.json "$artifacts/probe-package-lock.json"
 cp "$fixture/test.mjs" "$tools/test.mjs"
 cp "$fixture/renderer.tsx" "$root/packages/react/.offline-probe/renderer.tsx"
@@ -19,16 +19,16 @@ cd "$root"
   --bundle --platform=browser --format=iife --jsx=automatic \
   --define:process.env.NODE_ENV='"production"' --outfile="$app/renderer.js"
 cp "$fixture/"{index.html,main.cjs,preload.cjs} "$app/"
-node - "$app" "$tools" <<'NODE'
+node - "$app" <<'NODE'
 const fs = require("node:fs");
-const [app, tools] = process.argv.slice(2);
+const [app] = process.argv.slice(2);
 fs.writeFileSync(app + "/package.json", JSON.stringify({
   name: "mcp-offline-probe", version: "0.0.0", main: "main.cjs",
   description: "Offline MCP Apps experimental fixture",
   author: "assistant-ui experiment",
   build: {
     appId: "dev.aui.offlineprobe", productName: "mcp-offline-probe",
-    electronVersion: "45.7.0", electronDist: tools + "/node_modules/electron/dist",
+    electronVersion: "45.7.0",
     linux: { target: "dir", executableName: "mcp-offline-probe" },
     directories: { output: "out" }, asar: true, npmRebuild: false,
     files: ["index.html", "renderer.js", "main.cjs", "preload.cjs", "package.json"],
@@ -36,5 +36,5 @@ fs.writeFileSync(app + "/package.json", JSON.stringify({
 }, null, 2));
 NODE
 cd "$app"
-"$tools/node_modules/.bin/electron-builder" --linux --dir
+"$tools/node_modules/.bin/electron-builder" --linux --dir --publish never
 xvfb-run -a node "$tools/test.mjs" "$app/out/linux-unpacked/mcp-offline-probe" "$artifacts"
