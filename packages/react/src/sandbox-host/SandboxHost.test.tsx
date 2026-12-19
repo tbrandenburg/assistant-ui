@@ -164,6 +164,144 @@ describe("SandboxHost", () => {
     expect(iframe.isConnected).toBe(false);
   });
 
+  it("releases a late local document without replacing the current frame", async () => {
+    const staleDispose = vi.fn();
+    const currentDispose = vi.fn();
+    const onMessage = vi.fn();
+    let resolveStale!: (lease: { url: string; dispose: () => void }) => void;
+    const pending = new Promise<{ url: string; dispose: () => void }>(
+      (resolve) => {
+        resolveStale = resolve;
+      },
+    );
+    const unsafeCreateLocalDocument = vi.fn((html: string, _signal: AbortSignal) =>
+      html === "old"
+        ? pending
+        : Promise.resolve({
+            url: "aui-probe://current/",
+            dispose: currentDispose,
+          }),
+    );
+    const createBridge = vi.fn(() => ({ onMessage, dispose: vi.fn() }));
+
+    const render = (key: string) =>
+      root.render(
+        <SandboxHost
+          content={{ html: key }}
+          contentKey={key}
+          sandbox={{ unsafeCreateLocalDocument }}
+          createBridge={createBridge}
+        />,
+      );
+
+    await act(async () => render("old"));
+    const signal = unsafeCreateLocalDocument.mock.calls[0]![1];
+    expect(signal.aborted).toBe(false);
+    expect(container.querySelector("iframe")).toBeNull();
+
+    await act(async () => render("new"));
+    expect(signal.aborted).toBe(true);
+    const current = container.querySelector("iframe")!;
+    expect(current.src).toBe("aui-probe://current/");
+
+    await act(async () => {
+      resolveStale({ url: "aui-probe://stale/", dispose: staleDispose });
+    });
+
+    expect(staleDispose).toHaveBeenCalledTimes(1);
+    expect(currentDispose).not.toHaveBeenCalled();
+    expect(container.querySelectorAll("iframe")).toHaveLength(1);
+    expect(container.querySelector("iframe")).toBe(current);
+    expect(createBridge).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: current.contentWindow,
+        origin: "null",
+        data: validData,
+      }),
+    );
+    expect(onMessage).toHaveBeenCalledTimes(1);
+
+    await act(async () => root.unmount());
+    expect(currentDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts pending local document creation and disposes a late lease on unmount", async () => {
+    let resolveLease!: (lease: { url: string; dispose: () => void }) => void;
+    const pending = new Promise<{ url: string; dispose: () => void }>(
+      (resolve) => {
+        resolveLease = resolve;
+      },
+    );
+    const unsafeCreateLocalDocument = vi.fn(
+      (_html: string, _signal: AbortSignal) => pending,
+    );
+    const dispose = vi.fn();
+    const createBridge = vi.fn(() => ({
+      onMessage: vi.fn(),
+      dispose: vi.fn(),
+    }));
+    const onError = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <SandboxHost
+          content={{ html: "pending" }}
+          contentKey="pending"
+          sandbox={{ unsafeCreateLocalDocument }}
+          createBridge={createBridge}
+          onError={onError}
+        />,
+      );
+    });
+    const signal = unsafeCreateLocalDocument.mock.calls[0]![1];
+    expect(signal.aborted).toBe(false);
+
+    await act(async () => root.unmount());
+    expect(signal.aborted).toBe(true);
+    await act(async () => {
+      resolveLease({ url: "aui-probe://late/", dispose });
+    });
+
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(createBridge).not.toHaveBeenCalled();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("releases a local document lease that does not use a local scheme", async () => {
+    const dispose = vi.fn();
+    const onError = vi.fn();
+    const createBridge = vi.fn(() => ({
+      onMessage: vi.fn(),
+      dispose: vi.fn(),
+    }));
+
+    await act(async () => {
+      root.render(
+        <SandboxHost
+          content={{ html: "invalid" }}
+          contentKey="invalid"
+          sandbox={{
+            unsafeCreateLocalDocument: async () => ({
+              url: "https://example.test/",
+              dispose,
+            }),
+          }}
+          createBridge={createBridge}
+          onError={onError}
+        />,
+      );
+    });
+    expect(onError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Expected a host-registered local document URL" }),
+    );
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(createBridge).not.toHaveBeenCalled();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(renderHtmlMock).not.toHaveBeenCalled();
+  });
+
   it("loads the shim from the configured unsafeShimDomain", async () => {
     renderHtmlMock.mockImplementation(() => new Promise(() => {}));
 

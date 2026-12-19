@@ -26,10 +26,10 @@ app.whenReady().then(async () => {
     callback({ cancel: true });
   });
   protocol.handle(scheme, (request) => {
-    const html = documents.get(request.url);
-    if (html === undefined) return new Response("Not found", { status: 404 });
+    const document = documents.get(request.url);
+    if (document === undefined) return new Response("Not found", { status: 404 });
     counters.served++;
-    return new Response(html, {
+    return new Response(document.html, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Content-Security-Policy": guestCsp,
@@ -39,12 +39,13 @@ app.whenReady().then(async () => {
       },
     });
   });
-  ipcMain.handle("probe:open", (event, html) => {
+  ipcMain.handle("probe:open", (event, html, scope) => {
     authorize(event);
-    if (typeof html !== "string" || html.length > 100000 || documents.size >= 4)
+    if (typeof html !== "string" || html.length > 100000 || documents.size >= 4 ||
+        (scope !== "app" && scope !== "foreign"))
       throw new Error("Invalid document");
     const url = scheme + "://" + randomUUID() + "/";
-    documents.set(url, html);
+    documents.set(url, { html, scope });
     counters.issued++;
     return url;
   });
@@ -52,7 +53,7 @@ app.whenReady().then(async () => {
   ipcMain.handle("probe:call", (event, params) => {
     authorize(event);
     if (
-      documents.size === 0 || params.serverId !== "fixture" ||
+      documents.get(params.documentUrl)?.scope !== "app" || params.serverId !== "fixture" ||
       params.name !== "refresh" || params.arguments?.days !== 7
     ) {
       counters.denied++;

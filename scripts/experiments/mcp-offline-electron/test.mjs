@@ -51,14 +51,48 @@ for (const mode of ["stock", "local"]) {
       await page.evaluate(() => window.forge());
       await poll(() => page.evaluate(() => window.diagnostics.forged), "foreign opaque frame sent forged request");
       assert.equal(await page.evaluate(() => window.probe.status().then((s) => s.executed)), 1);
-      await page.evaluate(() => window.removeForeign());
       await page.screenshot({path:join(artifacts,"local-interaction.png")});
+
+      // Try a same-scheme navigation, which the parent CSP alone allows.
+      // Keep another document active to ensure the tool guard is lease-specific.
+      const firstUrl = await page.locator("[data-mcp-app-resource] iframe").getAttribute("src");
+      const foreignUrl = await page.locator("#foreign").getAttribute("src");
+      const beforeNavigation = await page.evaluate(() => window.probe.status());
+      assert.equal(beforeNavigation.active, 2);
+      await page.evaluate((url) => {
+        document.querySelector("[data-mcp-app-resource] iframe").contentWindow.postMessage({
+          probe: "navigation-target", url,
+        }, "*");
+      }, foreignUrl);
+      await frame.getByRole("button", { name: "Navigate to other document" }).click();
+      await poll(() => page.evaluate(() => window.probe.status().then((s) => s.navigations === 1 && s.active === 1)), "navigation denied and original lease revoked");
+      assert.equal(await frame.locator("#ready").textContent(), "initialized");
+      assert.equal(await page.evaluate(() => window.probe.status().then((s) => s.served)), beforeNavigation.served);
+      await frame.locator("#refresh").click();
+      await poll(() => frame.locator("#result").textContent().then((t) => t.includes("Tool not authorized")), "revoked guest tool denied while another document is active");
+      assert.equal(await page.evaluate(() => window.probe.status().then((s) => s.executed)), 1);
+
+      // Replace the revoked MCP app with a freshly authorized resource.
+      await page.locator("#replace").click();
+      const replaced = page.frameLocator('[data-mcp-app-resource="ui://fixture/dashboard-2"] iframe');
+      await poll(() => replaced.locator("#ready").textContent({ timeout: 1000 }).then((t) => t === "initialized").catch(() => false), "replacement initializes");
+      assert.notEqual(await page.locator('[data-mcp-app-resource="ui://fixture/dashboard-2"] iframe').getAttribute("src"), firstUrl);
+      assert.equal(await page.locator('[data-mcp-app-resource="ui://fixture/dashboard-1"] iframe').count(), 0);
+      await poll(() => page.evaluate(() => window.probe.status().then((s) => s.active === 2)), "replacement and foreign leases only");
+      await replaced.locator("#refresh").click();
+      await poll(() => replaced.locator("#result").textContent().then((t) => t === "Refresh complete"), "replacement tool permitted");
+      assert.equal(await page.evaluate(() => window.probe.status().then((s) => s.executed)), 2);
+      await page.screenshot({path:join(artifacts,"local-replacement.png")});
+      await page.evaluate(() => window.removeForeign());
       await page.locator("#withdraw").click();
       await page.locator("#fallback").waitFor();
       await poll(() => page.evaluate(() => window.probe.status().then((s) => s.active === 0)), "document leases released");
       assert.equal(await page.locator("[data-mcp-app-resource] iframe").count(), 0);
       const status = await page.evaluate(() => window.probe.status());
       assert.equal(status.externalRequests, 0);
+      assert.equal(status.navigations, 1);
+      assert.equal(status.denied, 1);
+      assert.equal(status.executed, 2);
       evidence.push({ mode, outcome: "LOCAL_MCP_APP_ELECTRON_OK", status });
     }
   } finally {
