@@ -25,6 +25,15 @@ export type SandboxHostConfig = {
    * suffix on the Public Suffix List.
    */
   unsafeShimDomain?: string;
+  /**
+   * Trusted host only: serve the prepared HTML with an independent CSP and
+   * deny guest navigation. The document lease is released on teardown.
+   * This path uses an opaque-origin, scripts-only iframe instead of the shim.
+   */
+  unsafeCreateLocalDocument?: (
+    html: string,
+    signal: AbortSignal,
+  ) => Promise<{ url: string; dispose: () => void }>;
   product?: string;
   className?: string;
   style?: CSSProperties;
@@ -64,9 +73,65 @@ export function isSandboxFrameMessage(
   event: MessageEvent,
   frame: { iframe: HTMLIFrameElement; origin: string },
 ): boolean {
+  const source = frame.iframe.contentWindow;
   return (
-    event.source === frame.iframe.contentWindow && event.origin === frame.origin
+    source !== null &&
+    event.source === source &&
+    event.origin === frame.origin
   );
+}
+
+type LocalDocument = Awaited<
+  ReturnType<NonNullable<SandboxHostConfig["unsafeCreateLocalDocument"]>>
+>;
+type LocalFrame = SandboxHostFrame & { start: () => void; dispose: () => void };
+
+function createLocalFrame(
+  doc: LocalDocument,
+  container: HTMLElement,
+): LocalFrame {
+  const url = new URL(doc.url);
+  // Only a trusted host's registered document scheme is supported here.
+  if (
+    !url.hostname ||
+    /^(https?|file|data|javascript|blob|about|chrome|chrome-extension):$/.test(
+      url.protocol,
+    )
+  )
+    throw new TypeError("Expected a host-registered local document URL");
+  const iframe = container.ownerDocument.createElement("iframe");
+  iframe.setAttribute("sandbox", "allow-scripts");
+  iframe.referrerPolicy = "no-referrer";
+  iframe.style.cssText = "border:0;width:100%;height:100%;display:block";
+  let active = true;
+  let loaded = false;
+  const dispose = () => {
+    if (!active) return;
+    active = false;
+    iframe.removeEventListener("load", onLoad);
+    iframe.remove();
+    doc.dispose();
+  };
+  const onLoad = () => {
+    if (loaded) dispose();
+    loaded = true;
+  };
+  iframe.addEventListener("load", onLoad);
+  return {
+    iframe,
+    get origin() {
+      return active ? "null" : "";
+    },
+    sendMessage(data, transfer) {
+      if (active) iframe.contentWindow?.postMessage(data, "*", transfer ?? []);
+    },
+    start() {
+      if (!active) return;
+      iframe.src = url.href;
+      container.appendChild(iframe);
+    },
+    dispose,
+  };
 }
 
 type LiveSnapshot = {
@@ -105,7 +170,7 @@ export function SandboxHost({
     if (!container) return;
 
     let cancelled = false;
-    let frame: RenderedFrame | null = null;
+    let frame: RenderedFrame | LocalFrame | null = null;
     let bridge: SandboxBridge | null = null;
     let onMessage: ((event: MessageEvent) => void) | null = null;
     const renderController = new AbortController();
@@ -122,35 +187,49 @@ export function SandboxHost({
       );
     };
 
-    let scf: SafeContentFrame;
-    try {
-      scf = new SafeContentFrame(sb?.product ?? DEFAULT_PRODUCT, {
+    const renderFrame = async (): Promise<RenderedFrame | LocalFrame> => {
+      if (sb?.unsafeCreateLocalDocument) {
+        if (
+          sb.unsafeShimDomain !== undefined ||
+          sb.sandbox !== undefined ||
+          sb.enableBrowserCaching !== undefined ||
+          sb.salt !== undefined ||
+          sb.useShadowDom !== undefined ||
+          sb.unsafeDocumentWrite !== undefined
+        ) {
+          throw new TypeError(
+            "A local document cannot use Safe Content Frame options",
+          );
+        }
+        const doc = await sb.unsafeCreateLocalDocument(
+          liveContent.html,
+          renderController.signal,
+        );
+        try {
+          return createLocalFrame(doc, container);
+        } catch (error) {
+          doc.dispose();
+          throw error;
+        }
+      }
+      const scf = new SafeContentFrame(sb?.product ?? DEFAULT_PRODUCT, {
         ...(sb?.sandbox !== undefined && { sandbox: sb.sandbox }),
-        ...(sb?.useShadowDom !== undefined && {
-          useShadowDom: sb.useShadowDom,
-        }),
+        ...(sb?.useShadowDom !== undefined && { useShadowDom: sb.useShadowDom }),
         ...(sb?.enableBrowserCaching !== undefined && {
           enableBrowserCaching: sb.enableBrowserCaching,
         }),
         ...(sb?.salt !== undefined && { salt: sb.salt }),
-        ...(sb?.unsafeShimDomain !== undefined && {
-          unsafeShimDomain: sb.unsafeShimDomain,
+        ...(sb?.unsafeShimDomain !== undefined && { unsafeShimDomain: sb.unsafeShimDomain }),
+      });
+      return scf.renderHtml(liveContent.html, container, {
+        signal: renderController.signal,
+        ...(sb?.unsafeDocumentWrite !== undefined && {
+          unsafeDocumentWrite: sb.unsafeDocumentWrite,
         }),
       });
-    } catch (err) {
-      reportError(err);
-      return;
-    }
-
-    const renderOpts = {
-      signal: renderController.signal,
-      ...(sb?.unsafeDocumentWrite !== undefined && {
-        unsafeDocumentWrite: sb.unsafeDocumentWrite,
-      }),
     };
 
-    scf
-      .renderHtml(liveContent.html, container, renderOpts)
+    void renderFrame()
       .then((rendered) => {
         if (cancelled) {
           rendered.dispose();
@@ -186,6 +265,12 @@ export function SandboxHost({
           bridge?.onMessage(event);
         };
         window.addEventListener("message", onMessage);
+
+        if ("start" in rendered) {
+          // Install the bridge before a local document can send its first request.
+          rendered.start();
+          return;
+        }
 
         // renderHtml resolves at iframe load, which a shim that was never
         // served also reaches, so a completed render is only known once the

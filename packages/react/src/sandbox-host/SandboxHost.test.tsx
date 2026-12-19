@@ -112,6 +112,58 @@ describe("SandboxHost", () => {
     container.remove();
   });
 
+  it("mounts an opaque local document and releases its lease", async () => {
+    const dispose = vi.fn();
+    const onMessage = vi.fn();
+    const unsafeCreateLocalDocument = vi.fn(async () => ({
+      url: "aui-probe://example/",
+      dispose,
+    }));
+
+    await act(async () => {
+      root.render(
+        <SandboxHost
+          content={{ html: "<h1>Local</h1>" }}
+          contentKey="local"
+          sandbox={{ unsafeCreateLocalDocument }}
+          createBridge={(frame) => {
+            expect(frame.iframe.isConnected).toBe(false);
+            expect(frame.origin).toBe("null");
+            return { onMessage, dispose: vi.fn() };
+          }}
+        />,
+      );
+    });
+
+    expect(unsafeCreateLocalDocument).toHaveBeenCalledWith(
+      "<h1>Local</h1>",
+      expect.any(AbortSignal),
+    );
+    expect(constructorMock).not.toHaveBeenCalled();
+    const iframe = container.querySelector("iframe")!;
+    expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: iframe.contentWindow,
+        origin: "null",
+        data: validData,
+      }),
+    );
+    expect(onMessage).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: window,
+        origin: "null",
+        data: validData,
+      }),
+    );
+    expect(onMessage).toHaveBeenCalledTimes(1);
+
+    await act(async () => root.unmount());
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(iframe.isConnected).toBe(false);
+  });
+
   it("loads the shim from the configured unsafeShimDomain", async () => {
     renderHtmlMock.mockImplementation(() => new Promise(() => {}));
 

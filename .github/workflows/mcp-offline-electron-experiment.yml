@@ -1,0 +1,32 @@
+name: Offline MCP Apps / packaged Electron
+on:
+  push:
+    branches: [experiment/11496-offline-mcp-app]
+permissions:
+  contents: read
+jobs:
+  electron:
+    if: github.repository == 'tbrandenburg/assistant-ui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: pnpm/action-setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1
+        with:
+          run_install: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.15.1'
+      - run: pnpm install --frozen-lockfile --filter "{.}..." --filter "@assistant-ui/react..." --ignore-scripts
+      - run: pnpm exec turbo build --filter=@assistant-ui/react
+      - run: pnpm --filter @assistant-ui/react typecheck
+      - run: pnpm --filter @assistant-ui/react exec vitest run src/sandbox-host src/mcp-apps
+      - run: bash scripts/experiments/mcp-offline-electron/run.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: offline-electron-evidence
+          path: |
+            electron-probe-artifacts/*.json
+            electron-probe-artifacts/*.png
+          if-no-files-found: warn
